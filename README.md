@@ -43,6 +43,14 @@ npm run dev
 Viteは `/api` をFastAPIへプロキシします。開発画面は <http://127.0.0.1:5173> です。
 ビルド元は `frontend/index.html`、生成される画面ファイルは `frontend/dist/studio.html` です。確認用プレビューでは <http://127.0.0.1:4173/studio.html> を開きます。
 
+## Renderへデプロイ
+
+リポジトリの `render.yaml` にRender Web Serviceの設定があります。Build Commandは `pip install -r requirements.txt`、Start Commandは `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` です。Renderの設定画面から起動する場合も、Start Commandをこの値にしてください。`gunicorn app:app` は以前のFlask版を起動する設定です。
+
+Reactのビルド済みファイルを `frontend/dist/` に含めているため、RenderではPython依存関係を入れればFastAPIから画面も配信できます。フロントエンドを変更した場合は `cd frontend; npm run build` を実行し、生成された `dist/` の更新もコミットしてください。
+
+Render Freeのファイルシステムは永続化されず、サービスの再起動・スリープ・再デプロイでSQLiteデータが失われます。公開デモ用として使い、保持が必要なデータは無料インスタンスに保存しないでください。[Renderの無料プラン仕様](https://render.com/docs/free)ではFree Web Serviceに永続ディスクを使えません。
+
 ## 運用フロー
 
 1. JSONを取り込み、移行元データを更新します。
