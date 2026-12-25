@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f3f5f4"><title>SafeShift Studio — Ops Control</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<div class="layout">
+  <aside class="sidebar"><a class="brand" href="/"><span class="brandmark">S</span><span>SafeShift<small>OPS CONTROL</small></span></a>
+    <div class="workspace-caption">WORKSPACE</div><div class="workspace"><i></i><span>本番データ運用</span><b>⌄</b></div>
+    <div class="nav-caption">OPERATIONS</div><nav><a class="nav active" href="#overview"><span>◫</span>運用概要</a><a class="nav" href="#diff"><span>⇄</span>Dry-Run 差分</a><a class="nav" href="#backups"><span>◷</span>保全と復元</a><a class="nav" href="#audit"><span>≡</span>監査ログ</a></nav>
+    <div class="security-note"><span class="lock">⌑</span><b>セーフガード有効</b><p>実行前チェックとPIIマスキングが有効です。</p><div><i></i> ローカル運用環境</div></div>
+    <div class="side-bottom"><span class="user-avatar">O</span><div><b>Operations</b><small>運用ワークスペース</small></div><span class="more">···</span></div>
+  </aside>
+  <main>
+    <header class="topbar"><div class="crumb">運用ワークスペース <span>/</span> データ整合性</div><div class="top-right"><span class="env"><i></i> DEMO ENVIRONMENT</span><button class="icon-btn" title="通知">♧</button></div></header>
+    <div class="page" id="overview">
+      <div class="heading"><div><div class="overline">DATA INTEGRITY &amp; SAFE OPERATIONS</div><h1>運用コントロール</h1><p>変更を確認してから実行。データの状態と復元ポイントをひと目で管理します。</p></div><button class="primary" id="runDry">▷ <span>Dry-Run を実行</span></button></div>
+      <div class="callout"><div class="callout-symbol">✓</div><div><b>実行前チェックが有効です</b><p>差分をプレビューし、実行直前にデータが変わっていないか再検査します。</p></div><span class="callout-state">PROTECTED</span></div>
+      <section class="metrics"><article class="metric"><div class="metric-label">現行レコード <span class="metric-icon green">▤</span></div><strong id="recordCount">—</strong><small>ターゲットデータ</small></article><article class="metric"><div class="metric-label">新規 <span class="metric-icon blue">＋</span></div><strong id="newCount">—</strong><small>追加されるレコード</small></article><article class="metric"><div class="metric-label">更新 <span class="metric-icon violet">↻</span></div><strong id="updateCount">—</strong><small>内容に変更あり</small></article><article class="metric"><div class="metric-label">確認が必要 <span class="metric-icon amber">!</span></div><strong id="attentionCount">—</strong><small>欠損・ハッシュ不一致</small></article></section>
+      <section class="panel diff-panel" id="diff"><div class="panel-title"><div><div class="title-row"><h2>Dry-Run 差分プレビュー</h2><span class="tag" id="planTag">未実行</span></div><p>取り込み元と現行データを比較。PIIは画面上でマスキングしています。</p></div><div class="panel-actions"><button class="quiet" id="importBtn">↑ <span>JSONを取り込む</span></button><input id="importFile" type="file" accept="application/json,.json" hidden><button class="quiet" id="exportBtn">↓ <span>エクスポート</span></button></div></div>
+        <div class="diff-summary"><div><span class="legend-dot new-dot"></span>新規 <b id="sNew">0</b></div><div><span class="legend-dot update-dot"></span>更新 <b id="sUpdate">0</b></div><div><span class="legend-dot missing-dot"></span>欠損 <b id="sMissing">0</b></div><div><span class="legend-dot hash-dot"></span>ハッシュ不一致 <b id="sHash">0</b></div><div><span class="legend-dot same-dot"></span>変更なし <b id="sSame">0</b></div></div>
+        <div class="table-wrap"><table><thead><tr><th>レコード ID</th><th>判定</th><th>変更内容</th><th>整合性</th><th></th></tr></thead><tbody id="diffRows"></tbody></table></div>
+        <div class="table-foot"><span id="itemCount">差分を読み込み中…</span><span>欠損データは自動削除されません</span></div>
+        <div class="apply-bar"><div><b id="applyTitle">実行前に差分を確認してください</b><p id="applyHint">Dry-Runで影響範囲とチェック結果を作成します。</p></div><button class="primary compact" id="applyPlan" disabled>確認して反映 <span>→</span></button></div>
+      </section>
+      <section class="lower-grid"><article class="panel" id="backups"><div class="panel-title"><div><h2>保全ポイント</h2><p>実行前後の状態を保持。必要な時に復元できます。</p></div><span class="panel-icon">◷</span></div><div id="backupList" class="list"></div></article>
+        <article class="panel" id="audit"><div class="panel-title"><div><h2>監査ログ</h2><p>操作と実行結果の記録</p></div><a class="quiet" href="#audit">すべて見る →</a></div><div id="auditList" class="audit-list"></div></article></section>
+      <section class="panel dlq-panel"><div class="panel-title"><div><h2>再送キュー <span class="mini-badge" id="dlqCount">0</span></h2><p>実行前チェックで停止した項目を再確認して処理します。</p></div><span class="panel-icon">↻</span></div><div id="dlqList" class="dlq-empty">現在、再送待ちの項目はありません。</div></section>
+      <footer><span>SAFESHIFT STUDIO</span><i>•</i> データの変更を、確かな手順で。</footer>
+    </div>
+  </main>
+</div>
+<dialog id="confirmDialog"><div class="dialog"><button class="dialog-close" data-close>×</button><div class="overline">CHANGE SAFETY CHECK</div><h2 id="dialogTitle">反映内容を確認</h2><p id="dialogText"></p><div class="confirm-details" id="confirmDetails"></div><div class="dialog-actions"><button class="quiet" data-close>戻る</button><button class="primary" id="confirmAction">この内容を反映</button></div></div></dialog>
+<div id="toast" class="toast" role="status"></div><script src="/app.js"></script>
+</body></html>
