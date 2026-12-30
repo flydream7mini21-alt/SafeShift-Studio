@@ -2,6 +2,8 @@
 
 SafeShift Studio はデータ整合性・運用保守・BCPを支援するWebアプリです。新しい構成ではPython/FastAPIとReact/TypeScriptをバックエンド・フロントエンドに分けています。画面はTailwind CSSでスタイルを管理し、現行データと移行元データをSQLite上の2系統で模擬します。
 
+PC画面は左に工程DAG、中央に選択工程とDry-Run、右にBefore/After・復元ポイント・監査ログを置く3ペイン構成です。体験ミッション、影響工程ハイライト、期限付きデモ代理パスと引き継ぎ案内コピーも含みます。
+
 ## ディレクトリ
 
 - `backend/` FastAPI、差分抽出、SHA-256検証、PIIマスキング、監査・バックアップAPI
@@ -82,8 +84,15 @@ Render Freeのファイルシステムは永続化されず、サービスの再
 - `POST /api/plans/{id}/execute` 実行前チェック後に反映
 - `POST /api/backups/{id}/restore` バックアップを復元
 - `POST /api/dlq/{id}/retry` DLQ対象を再検証し、新しいDry-Runプランを作成
+- `POST /api/proxy-grants` 30分または2時間のデモ代理パスを発行
+- `POST /api/proxy-grants/{id}/expire` 代理パス失効と403拒否を確認
+- `POST /api/reset` 比較データを初期化（実行前データは保全、監査ログ・履歴は維持）
 - `GET /api/export` PIIマスキング済みJSONを出力
 
 ## セキュリティ上の範囲
 
-新しいFastAPIサーバーも `127.0.0.1` でのローカル利用を前提にしています。JIT一時権限やPC限定の欠員引き継ぎを実運用するには、認証・役割ベース認可・PC判定・期限切れ処理・改ざん防止監査ログを別途接続してください。本アプリ単体はそれらを提供しません。ローカルSQLiteファイルには暗号化や暗号学的な改ざん防止機能がないため、本番ネットワークへそのまま公開しないでください。
+画面上のロールと代理パスは、権限シミュレーションを体験するためのデモ機能です。期限付きトークンとAPI側の403拒否は動作しますが、本人確認がないため、誰でもデモロールや代理パスを選べます。実データや本番業務には使わず、本番化時は認証・認可・PC制御・改ざん防止監査ログを接続してください。SQLiteファイルは暗号化されず、Render Freeではファイルシステムが永続化されません。
+
+Set-Location "C:\SafeShift Studio_課題"
+
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000

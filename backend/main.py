@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -30,6 +31,12 @@ class IncomingRecord(BaseModel):
 
 class IncomingBatch(BaseModel):
     records: list[IncomingRecord] = Field(min_length=1, max_length=10000)
+
+
+class ProxyGrantRequest(BaseModel):
+    node_key: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=4, max_length=240)
+    minutes: int = Field(ge=30, le=120)
 
 
 def now() -> str:
@@ -69,6 +76,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY AUTOINCREMENT,plan_id INTEGER,kind TEXT NOT NULL,created_at TEXT NOT NULL,records_json TEXT NOT NULL,FOREIGN KEY(plan_id) REFERENCES plans(id));
         CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL,actor TEXT NOT NULL DEFAULT 'system',target_key TEXT,before_json TEXT,after_json TEXT);
         CREATE TABLE IF NOT EXISTS dlq(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,record_key TEXT NOT NULL,reason TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open');
+        CREATE TABLE IF NOT EXISTS proxy_grants(id INTEGER PRIMARY KEY AUTOINCREMENT,token_hash TEXT NOT NULL,node_key TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,revoked_at TEXT,actor TEXT NOT NULL);
         """)
         existing_columns = {row["name"] for row in db.execute("PRAGMA table_info(audit_log)")}
         for name, definition in (("actor", "TEXT NOT NULL DEFAULT 'system'"), ("target_key", "TEXT"), ("before_json", "TEXT"), ("after_json", "TEXT")):
@@ -91,6 +99,13 @@ def init_db():
             ]
             db.executemany("INSERT INTO incoming VALUES(?,?)", [(k, canonical(v)) for k, v in source])
             db.execute("INSERT INTO audit_log(created_at,action,detail) VALUES(?,?,?)", (now(), "workspace_initialized", "サンプルデータを初期化しました。"))
+        if not db.execute("SELECT 1 FROM audit_log WHERE action='demo_story_handoff'").fetchone():
+            db.execute("INSERT INTO audit_log(created_at,action,detail,actor,target_key,before_json,after_json) VALUES(?,?,?,?,?,?,?)",
+                       (now(), "demo_story_handoff", "サンプル: 工程Bの確認作業を30分の代理パスで引き継ぎました。", "demo_admin", "node-B", canonical({"role": "viewer"}), canonical({"role": "proxy", "ttl_minutes": 30})))
+            db.execute("INSERT INTO audit_log(created_at,action,detail,actor,target_key,before_json,after_json) VALUES(?,?,?,?,?,?,?)",
+                       (now(), "demo_story_restore", "サンプル: 反映後にBeforeスナップショットへ復元しました。", "demo_admin", "usr_1002", canonical({"plan": "basic"}), canonical({"plan": "standard"})))
+            db.execute("INSERT INTO audit_log(created_at,action,detail,actor,target_key,before_json,after_json) VALUES(?,?,?,?,?,?,?)",
+                       (now(), "demo_story_hash", "サンプル: ハッシュ不一致を検知し、反映前レビューへ保留しました。", "system", "usr_1005", canonical({"stored_hash": "ffffffff…ffff"}), canonical({"computed_hash": "mismatch"})))
 
 
 def mask_value(key: str, value):
@@ -142,10 +157,26 @@ def public_items(items):
     return [{**item, "before": mask(item["before"]), "after": mask(item["after"])} for item in items]
 
 
-def require_admin(x_demo_role: str = Header(default="viewer", alias="X-Demo-Role")) -> str:
+def require_demo_admin(x_demo_role: str = Header(default="viewer", alias="X-Demo-Role")) -> str:
     if x_demo_role != "admin":
-        raise HTTPException(403, "閲覧ロールでは変更操作を実行できません。デモ管理者に切り替えてください。")
+        raise HTTPException(403, "この操作にはデモ管理者ロールが必要です。")
     return "demo_admin"
+
+
+def require_editor(x_demo_role: str = Header(default="viewer", alias="X-Demo-Role"),
+                   x_proxy_token: str | None = Header(default=None, alias="X-Proxy-Token")) -> str:
+    if x_demo_role == "admin":
+        return "demo_admin"
+    if x_demo_role != "proxy" or not x_proxy_token:
+        raise HTTPException(403, "閲覧ロールでは実行できません。代理パスを発行してください。")
+    token_hash = hashlib.sha256(x_proxy_token.encode()).hexdigest()
+    with connect() as db:
+        grant = db.execute("SELECT * FROM proxy_grants WHERE token_hash=? AND revoked_at IS NULL ORDER BY id DESC LIMIT 1", (token_hash,)).fetchone()
+    if not grant:
+        raise HTTPException(403, "代理パスが無効です。")
+    if datetime.fromisoformat(grant["expires_at"]) <= datetime.now(timezone.utc):
+        raise HTTPException(403, "代理パスの期限が切れています。403でブロックしました。")
+    return f"proxy:{grant['id']}"
 
 
 def audit(db, action: str, detail: str, actor: str, target_key: str | None = None, before=None, after=None):
@@ -169,15 +200,79 @@ def get_state():
         backups = [dict(row) for row in db.execute("SELECT id,plan_id,kind,created_at FROM backups ORDER BY id DESC LIMIT 8")]
         audit_rows = [dict(row) for row in db.execute("SELECT id,created_at,action,detail,actor,target_key,before_json,after_json FROM audit_log ORDER BY id DESC LIMIT 500")]
         dlq = [dict(row) for row in db.execute("SELECT id,created_at,record_key,reason,status FROM dlq ORDER BY id DESC LIMIT 12")]
+        grants = [dict(row) for row in db.execute("SELECT id,node_key,reason,created_at,expires_at,actor FROM proxy_grants WHERE revoked_at IS NULL ORDER BY id DESC LIMIT 10")]
         record_count = db.execute("SELECT COUNT(*) FROM records").fetchone()[0]
     for row in audit_rows:
         row["before"] = mask(json.loads(row.pop("before_json"))) if row.get("before_json") else None
         row["after"] = mask(json.loads(row.pop("after_json"))) if row.get("after_json") else None
-    return dict(summary=count_items(items), record_count=record_count, items=public_items(items), plans=plans, backups=backups, audit=audit_rows, dlq=dlq, mask_pii=True)
+    return dict(summary=count_items(items), record_count=record_count, items=public_items(items), plans=plans, backups=backups, audit=audit_rows, dlq=dlq, grants=grants, mask_pii=True)
+
+
+@app.post("/api/proxy-grants")
+def create_proxy_grant(payload: ProxyGrantRequest, x_demo_role: str = Header(default="viewer", alias="X-Demo-Role")):
+    if x_demo_role not in ("admin", "viewer"):
+        raise HTTPException(403, "新しい代理パスは閲覧またはデモ管理者ロールから発行してください。")
+    if payload.minutes not in (30, 120):
+        raise HTTPException(400, "期限は30分または2時間を選んでください。")
+    token = secrets.token_urlsafe(32)
+    created = datetime.now(timezone.utc)
+    expires = created + timedelta(minutes=payload.minutes)
+    actor = "demo_admin" if x_demo_role == "admin" else "demo_viewer"
+    with connect() as db:
+        grant_id = db.execute("INSERT INTO proxy_grants(token_hash,node_key,reason,created_at,expires_at,actor) VALUES(?,?,?,?,?,?)",
+                              (hashlib.sha256(token.encode()).hexdigest(), payload.node_key, payload.reason, created.isoformat(timespec="seconds"), expires.isoformat(timespec="seconds"), actor)).lastrowid
+        audit(db, "proxy_grant_issued", f"{payload.node_key} の代理パスを{payload.minutes}分発行しました。", actor, payload.node_key,
+              {"role": x_demo_role}, {"role": "proxy", "expires_at": expires.isoformat(timespec="seconds"), "reason": payload.reason})
+    return dict(id=grant_id, token=token, node_key=payload.node_key, reason=payload.reason,
+                created_at=created.isoformat(timespec="seconds"), expires_at=expires.isoformat(timespec="seconds"), minutes=payload.minutes)
+
+
+@app.post("/api/proxy-grants/{grant_id}/expire")
+def expire_proxy_grant(grant_id: int, actor: str = Depends(require_editor)):
+    with connect() as db:
+        grant = db.execute("SELECT * FROM proxy_grants WHERE id=? AND revoked_at IS NULL", (grant_id,)).fetchone()
+        if not grant:
+            raise HTTPException(404, "代理パスが見つかりません。")
+        if actor != "demo_admin" and actor != f"proxy:{grant_id}":
+            raise HTTPException(403, "自分の代理パスだけ期限切れにできます。")
+        old_expiry = grant["expires_at"]
+        expired_at = now()
+        db.execute("UPDATE proxy_grants SET expires_at=? WHERE id=?", (expired_at, grant_id))
+        audit(db, "proxy_grant_expired_test", "期限切れテストを実行し、代理パスを失効させました。", actor, grant["node_key"],
+              {"expires_at": old_expiry}, {"expires_at": expired_at, "expected_result": "403"})
+    return dict(ok=True, grant_id=grant_id, expired_at=expired_at)
+
+
+@app.post("/api/reset")
+def reset_demo(actor: str = Depends(require_demo_admin)):
+    target = [
+        ("usr_1001", {"name": "佐藤 花子", "email": "hanako@example.test", "plan": "standard", "status": "active"}),
+        ("usr_1002", {"name": "鈴木 陸", "email": "riku@example.test", "plan": "basic", "status": "active"}),
+        ("usr_1004", {"name": "高橋 葵", "email": "aoi@example.test", "plan": "standard", "status": "active"}),
+        ("usr_1005", {"name": "小林 蓮", "email": "ren@example.test", "plan": "pro", "status": "active"}),
+    ]
+    source = [
+        ("usr_1001", {"name": "佐藤 花子", "email": "hanako@example.test", "plan": "standard", "status": "active"}),
+        ("usr_1002", {"name": "鈴木 陸", "email": "riku@example.test", "plan": "premium", "status": "active"}),
+        ("usr_1003", {"name": "田中 美咲", "email": "misaki@example.test", "plan": "basic", "status": "active"}),
+        ("usr_1005", {"name": "小林 蓮", "email": "ren@example.test", "plan": "pro", "status": "active"}),
+    ]
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        safety_id = db.execute("INSERT INTO backups(plan_id,kind,created_at,records_json) VALUES(NULL,?,?,?)", ("before_demo_reset", now(), canonical(snapshot(db)))).lastrowid
+        db.execute("DELETE FROM records")
+        db.execute("DELETE FROM incoming")
+        db.execute("UPDATE proxy_grants SET revoked_at=? WHERE revoked_at IS NULL", (now(),))
+        for key, payload in target:
+            db.execute("INSERT INTO records VALUES(?,?,?,?)", (key, canonical(payload), "f" * 64 if key == "usr_1005" else digest(payload), now()))
+        db.executemany("INSERT INTO incoming VALUES(?,?)", [(key, canonical(payload)) for key, payload in source])
+        audit(db, "demo_reset", f"デモの比較データを初期状態へ戻しました。直前のデータはBackup #{safety_id}へ保全しました。", actor,
+              after={"safety_backup_id": safety_id, "record_count": len(target)})
+    return {"ok": True, "safety_backup_id": safety_id}
 
 
 @app.post("/api/incoming")
-def import_incoming(batch: IncomingBatch, actor: str = Depends(require_admin)):
+def import_incoming(batch: IncomingBatch, actor: str = Depends(require_editor)):
     keys = [entry.key.strip() for entry in batch.records]
     if any(not key for key in keys) or len(set(keys)) != len(keys):
         raise HTTPException(400, "レコードIDが空か重複しています。")
@@ -189,7 +284,7 @@ def import_incoming(batch: IncomingBatch, actor: str = Depends(require_admin)):
 
 
 @app.post("/api/dry-run")
-def dry_run(actor: str = Depends(require_admin)):
+def dry_run(actor: str = Depends(require_editor)):
     with connect() as db:
         items = compare(db)
         plan_id = db.execute("INSERT INTO plans(created_at,status,items_json,source_count) VALUES(?,?,?,?)", (now(), "ready", canonical(items), sum(x["status"] != "missing" for x in items))).lastrowid
@@ -198,7 +293,7 @@ def dry_run(actor: str = Depends(require_admin)):
 
 
 @app.post("/api/plans/{plan_id}/execute")
-def execute_plan(plan_id: int, actor: str = Depends(require_admin)):
+def execute_plan(plan_id: int, actor: str = Depends(require_editor)):
     stale = []
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -232,7 +327,7 @@ def execute_plan(plan_id: int, actor: str = Depends(require_admin)):
 
 
 @app.post("/api/backups/{backup_id}/restore")
-def restore_backup(backup_id: int, actor: str = Depends(require_admin)):
+def restore_backup(backup_id: int, actor: str = Depends(require_editor)):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         backup = db.execute("SELECT * FROM backups WHERE id=?", (backup_id,)).fetchone()
@@ -254,7 +349,7 @@ def restore_backup(backup_id: int, actor: str = Depends(require_admin)):
 
 
 @app.post("/api/dlq/{item_id}/retry")
-def retry_dlq(item_id: int, actor: str = Depends(require_admin)):
+def retry_dlq(item_id: int, actor: str = Depends(require_editor)):
     with connect() as db:
         row = db.execute("SELECT * FROM dlq WHERE id=?", (item_id,)).fetchone()
         if not row:
