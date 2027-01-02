@@ -285,7 +285,7 @@ export default function Workbench(){
       </aside>}
     </main>
 
-    {screen==='review'&&<footer className="bottom-action"><div className="bottom-alert"><span>{danger||warning?'⚠':'✓'}</span><b>未反映の変更：{data.items.filter(x=>x.status!=='unchanged').length}件（要確認 {warning+danger}件・危険 {danger}件）</b><small>{danger||warning?'検証結果と承認状態を確認してください。危険な変更があれば反映を停止します。':'検証に問題がありません。承認後に競合を再検証して反映できます。'}</small></div><button className="discard" disabled={busy} onClick={()=>{setPlanId(null);flash('変更を破棄しました。')}}>▧　変更を破棄</button><button className="apply" disabled={busy||role==='viewer'||(!planId&&!selected)} onClick={()=>planId?void approveAndApply():void runDryRun()}>▶　{planId?(currentPlan?.status==='approved'?'競合を再検証して反映':'承認して反映'):'変更を反映'}　</button></footer>}
+    {screen==='review'&&planId&&currentPlan?.status!=='applied'&&<footer className="bottom-action"><div className="bottom-alert"><span>{danger||warning?'⚠':'✓'}</span><b>未反映の変更：{data.items.filter(x=>x.status!=='unchanged').length}件（要確認 {warning+danger}件・危険 {danger}件）</b><small>{danger||warning?'検証結果と承認状態を確認してください。危険な変更があれば反映を停止します。':'検証に問題がありません。承認後に競合を再検証して反映できます。'}</small></div><button className="discard" disabled={busy} onClick={()=>{setPlanId(null);flash('変更を破棄しました。')}}>▧　変更を破棄</button><button className="apply" disabled={busy||role==='viewer'||(!planId&&!selected)} onClick={()=>planId?void approveAndApply():void runDryRun()}>▶　{planId?(currentPlan?.status==='approved'?'競合を再検証して反映':'承認して反映'):'変更を反映'}　</button></footer>}
 
     <input ref={fileRef} className="hidden" type="file" accept="application/json,.json" onChange={e=>void importJson(e.target.files?.[0])}/>
     {toast&&<div className="toast">{toast}</div>}
