@@ -7,7 +7,8 @@ type Plan = { id:number;created_at:string;status:string;source_count:number;targ
 type Backup = { id:number;plan_id:number|null;kind:string;created_at:string }
 type Audit = { id:number;created_at:string;action:string;detail:string;actor:string;target_key:string|null;before:Payload|null;after:Payload|null }
 type Dlq = { id:number;record_key:string;reason:string;status:string }
-type State = { record_count:number;items:Diff[];summary:Record<Status,number>;plans:Plan[];backups:Backup[];audit:Audit[];dlq:Dlq[] }
+type Grant = { id:number;node_key:string;reason:string;created_at:string;expires_at:string;actor:string }
+type State = { record_count:number;items:Diff[];summary:Record<Status,number>;plans:Plan[];backups:Backup[];audit:Audit[];dlq:Dlq[];grants:Grant[] }
 type Role = 'admin' | 'viewer' | 'proxy'
 
 const STATUS_LABEL:Record<Status,string>={new:'新規',update:'更新',missing:'削除',hash_mismatch:'ハッシュ不一致',unchanged:'変更なし'}
@@ -17,7 +18,7 @@ function dateTime(value:string){return new Intl.DateTimeFormat('ja-JP',{month:'n
 export default function Workbench(){
   const [role,setRole]=useState<Role>('viewer')
   const [data,setData]=useState<State|null>(null)
-  const [screen,setScreen]=useState<'overview'|'review'|'history'>('review')
+  const [screen,setScreen]=useState<'overview'|'review'|'history'>('overview')
   const [tab,setTab]=useState<'list'|'validation'|'conflict'|'approval'|'report'>('list')
   const [selectedKey,setSelectedKey]=useState<string>('usr_1002')
   const [planId,setPlanId]=useState<number|null>(null)
@@ -26,6 +27,7 @@ export default function Workbench(){
   const [rightClosed,setRightClosed]=useState(false)
   const [search,setSearch]=useState('')
   const [statusFilter,setStatusFilter]=useState('all')
+  const [notificationsOpen,setNotificationsOpen]=useState(false)
   const fileRef=useRef<HTMLInputElement>(null)
 
   async function api<T>(path:string,options:RequestInit={},asRole:Role=role):Promise<T>{
@@ -147,6 +149,10 @@ export default function Workbench(){
   const impact=summary.new+summary.update+summary.hash_mismatch
   const selected=data.items.find(x=>x.key===selectedKey)||data.items[0]||null
   const currentPlan=data.plans.find(x=>x.id===planId)||null
+  const readyPlans=data.plans.filter(plan=>plan.status==='ready')
+  const openDlq=data.dlq.filter(item=>item.status==='open')
+  const blockedPlans=data.plans.filter(plan=>plan.status==='stale')
+  const notificationCount=readyPlans.length+openDlq.length+blockedPlans.length
   const filtered=data.items.filter(item=>{
     const matchesSearch=!search||item.key.toLowerCase().includes(search.toLowerCase())||JSON.stringify(item.after).toLowerCase().includes(search.toLowerCase())
     const matchesStatus=statusFilter==='all'||item.status===statusFilter
@@ -165,10 +171,15 @@ export default function Workbench(){
         </label>
         <span className="proxy-status"><i/> システム稼働中</span>
       </div>
-      <button className="bell" aria-label="通知">♧<span/></button>
+      <button className="bell" aria-label="通知" onClick={()=>setNotificationsOpen(value=>!value)}>♧{notificationCount>0&&<span>{notificationCount}</span>}</button>
       <button className="project-picker">プロジェクト: sample⌄</button>
       <button className="gear" aria-label="設定">⚙</button>
     </header>
+    {notificationsOpen&&<aside className="notification-panel"><div className="notification-header"><b>システム通知</b><button onClick={()=>setNotificationsOpen(false)}>×</button></div>{notificationCount?<>
+      {readyPlans.map(plan=><button key={`approval-${plan.id}`} onClick={()=>{setNotificationsOpen(false);setScreen('review');setTab('approval')}}><span className="notification-icon">☑</span><div><b>承認待ち：Plan #{plan.id}</b><small>承認者の確認が必要です</small></div></button>)}
+      {openDlq.map(item=><button key={`dlq-${item.id}`} onClick={()=>{setNotificationsOpen(false);setScreen('review');setTab('conflict')}}><span className="notification-icon warning">↺</span><div><b>再送キュー：{item.record_key}</b><small>{item.reason}</small></div></button>)}
+      {blockedPlans.map(plan=><button key={`blocked-${plan.id}`} onClick={()=>{setNotificationsOpen(false);setScreen('review');setTab('conflict')}}><span className="notification-icon danger">!</span><div><b>競合停止：Plan #{plan.id}</b><small>実行前再検証で競合を検知しました</small></div></button>)}
+    </>:<p className="notification-empty">現在、対応が必要な通知はありません。</p>}</aside>}
 
     <aside className="sidebar">
       <nav className="main-nav">
@@ -236,7 +247,32 @@ export default function Workbench(){
         </div>
       </>}
 
-      {screen==='overview'&&<section className="simple-screen"><h1>運用状況</h1><div className="overview-cards"><article><b>現行レコード</b><strong>{data.record_count}</strong></article><article><b>対応が必要</b><strong>{warning+danger}</strong></article><article><b>承認待ち</b><strong>{data.plans.filter(p=>p.status==='ready').length}</strong></article></div><h2>推奨アクション</h2><button onClick={()=>setScreen('review')}>変更確認を開く</button></section>}
+      {screen==='overview'&&<section className="overview-screen">
+        <h1>運用状況 <small>システムの現在の状態と対応の必要性を確認できます。</small></h1>
+        <div className={`overview-banner ${notificationCount?'needs-attention':'healthy'}`}><span>{notificationCount?'!':'✓'}</span><div><b>{notificationCount?'対応が必要な通知があります':'現在、対応が必要な問題はありません'}</b><small>{notificationCount?`承認待ち ${readyPlans.length}件、再送キュー ${openDlq.length}件、競合停止 ${blockedPlans.length}件`: 'すべての工程が正常に稼働しています。'}</small></div></div>
+        <div className="overview-layout">
+          <div className="overview-main">
+            <h2>■ 現在の状態</h2>
+            <div className="status-flow">
+              <article><span>▤</span><div><b>データ整合性</b><strong>{openDlq.length||blockedPlans.length?'要確認':'正常'}</strong><small>{openDlq.length||blockedPlans.length?'再確認が必要':'作業可能'}</small></div></article><i>→</i>
+              <article><span>♙</span><div><b>確認</b><strong>{readyPlans.length?'承認待ち':'確認済み'}</strong><small>{readyPlans.length?`${readyPlans.length}件の承認待ち`:'確認済み'}</small></div></article><i>→</i>
+              <article><span>⇧</span><div><b>公開</b><strong>{blockedPlans.length?'停止中':'公開可能'}</strong><small>{blockedPlans.length?'競合を解消':'公開可能'}</small></div></article>
+            </div>
+            <h2>■ 運用サマリー</h2>
+            <div className="overview-metrics">
+              <article><span>▧</span><div><small>本日の変更件数</small><b>{data.items.filter(item=>item.status!=='unchanged').length} 件</b></div></article>
+              <article><span>☑</span><div><small>承認待ち</small><b>{readyPlans.length} 件</b></div></article>
+              <article><span>⚠</span><div><small>エラー・警告</small><b>{warning+danger+openDlq.length} 件</b></div></article>
+              <article><span>◷</span><div><small>発行中の代理権限</small><b>{data.grants?.length||0} 件</b></div></article>
+            </div>
+            <div className="latest-updates"><div><h2>■ 最近の更新</h2><button onClick={()=>setScreen('history')}>操作履歴を見る　→</button></div>{data.audit.slice(0,3).map(row=><article key={row.id}><time>{dateTime(row.created_at)}</time><b>{row.action}</b><span>{row.target_key||'システム全体'}</span><strong>{row.action==='preflight_blocked'||row.action==='restore_preflight_blocked'?'要確認':'成功'}</strong></article>)}</div>
+          </div>
+          <aside className="overview-side">
+            <section><h2>✓ システム健全性</h2><p>{openDlq.length||blockedPlans.length?'要確認':'データ整合性：正常'}</p><p>検証ルール：正常</p><p>処理キュー（DLQ）：{openDlq.length?'要確認':'正常'}</p></section>
+            <section><h2>▷ 次にできること</h2><button onClick={()=>setScreen('review')}>変更内容を確認する　›</button><button onClick={()=>setScreen('history')}>操作履歴を確認する　›</button><button onClick={()=>{setScreen('review');setTab('approval')}}>承認待ちを処理する　›</button></section>
+          </aside>
+        </div>
+      </section>}
 
       {screen==='history'&&<section className="simple-screen"><h1>操作履歴</h1><div className="history-list">{data.audit.slice(0,40).map(row=><article key={row.id}><span>{dateTime(row.created_at)}</span><b>{row.action}</b><p>{row.detail}</p><small>{row.actor}</small></article>)}</div></section>}
 
