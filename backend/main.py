@@ -339,7 +339,10 @@ def dry_run(actor: str = Depends(require_editor)):
 
 
 @app.post("/api/plans/{plan_id}/approve")
-def approve_plan(plan_id: int, payload: ApprovalRequest, actor: str = Depends(require_demo_admin)):
+def approve_plan(plan_id: int, payload: ApprovalRequest, x_demo_role: str = Header(default="viewer", alias="X-Demo-Role")):
+    if x_demo_role not in ("viewer", "admin"):
+        raise HTTPException(403, "承認にはReviewerまたはデモ管理者ロールが必要です。")
+    actor = "demo_reviewer" if x_demo_role == "viewer" else "demo_admin"
     with connect() as db:
         plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
         if not plan:
