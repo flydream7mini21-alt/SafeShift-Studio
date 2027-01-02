@@ -88,6 +88,20 @@ export default function Workbench(){
     finally{setBusy(false)}
   }
 
+  async function approvePlan(plan:Plan){
+    if(role!=='admin'){flash('承認には承認者ロールが必要です。ロールをAdminへ切り替えてください。');return}
+    const reason=window.prompt('承認理由を入力してください（4文字以上）','承認待ち内容と影響範囲を確認済み')
+    if(!reason||reason.trim().length<4){flash('承認理由が未入力のため承認を停止しました。');return}
+    setBusy(true)
+    try{
+      await api(`/api/plans/${plan.id}/approve`,{method:'POST',body:JSON.stringify({reason:reason.trim()})},'admin')
+      setPlanId(plan.id)
+      await load()
+      flash(`Plan #${plan.id} を承認し、対象内容を固定しました。`)
+    }catch(e){flash(e instanceof Error?e.message:'承認に失敗しました。')}
+    finally{setBusy(false)}
+  }
+
   async function restoreBackup(backup:Backup){
     setBusy(true)
     try{
@@ -149,8 +163,7 @@ export default function Workbench(){
             <option value="admin">Admin</option>
           </select>
         </label>
-        <span className="proxy-status"><i/> 代理操作中　残り 18:27</span>
-        <span className="demo-badge">DEMO</span>
+        <span className="proxy-status"><i/> システム稼働中</span>
       </div>
       <button className="bell" aria-label="通知">♧<span/></button>
       <button className="project-picker">プロジェクト: sample⌄</button>
@@ -166,12 +179,11 @@ export default function Workbench(){
       <div className="sidebar-divider"/>
       <div className="quick-menu">
         <small>クイックメニュー</small>
-        <button onClick={()=>setScreen('review')}><span>☑</span>承認待ち<b>{data.plans.filter(p=>p.status==='ready').length||3}</b></button>
+        <button onClick={()=>{setScreen('review');setTab('approval')}}><span>☑</span>承認待ち<b>{data.plans.filter(p=>p.status==='ready').length}</b></button>
         <button onClick={()=>{setScreen('review');setTab('report')}}><span>▤</span>バックアップ</button>
-        <button onClick={()=>{const open=data.dlq.find(d=>d.status==='open');if(open)void retryDlq(open);else setScreen('history')}}><span>↺</span>再送キュー (DLQ)<b>{data.dlq.filter(d=>d.status==='open').length}</b></button>
+        <button onClick={()=>{setScreen('review');setTab('conflict')}}><span>↺</span>再送キュー (DLQ)<b>{data.dlq.filter(d=>d.status==='open').length}</b></button>
         <button onClick={()=>setScreen('overview')}><span>♙</span>代理操作管理</button>
       </div>
-      <div className="guide-card"><b>▧ ガイド</b><button onClick={()=>flash('体験シナリオ1: 期限切れを確認します。')}>▷ ① 期限切れを体験</button><button onClick={()=>flash('体験シナリオ2: データ不一致を確認します。')}>▷ ② データ不一致検出</button><button onClick={()=>flash('体験シナリオ3: 変更競合を発生させます。')}>▷ ③ 変更競合を発生</button><button onClick={()=>{setScreen('overview');setTab('report')}}>▷ ④ 安全な復元を実行</button></div>
     </aside>
 
     <main className={`workspace ${screen==='review'?'review-workspace':''}`}>
@@ -210,14 +222,15 @@ export default function Workbench(){
               <div className="table-wrap"><table><thead><tr><th><input type="checkbox" readOnly/></th><th>対象ID</th><th>変更種別</th><th>変更内容（概要）</th><th>検証結果</th><th>競合</th><th>承認状態</th></tr></thead><tbody>
                 {filtered.map(item=>{
                   const risky=item.status==='hash_mismatch'||item.status==='missing'
-                  return <tr key={item.key} className={selectedKey===item.key?'selected':''} onClick={()=>{setSelectedKey(item.key);setRightClosed(false)}}><td><input type="checkbox"/></td><td>{item.key}</td><td><span className={`kind ${item.status}`}>{STATUS_LABEL[item.status]}</span></td><td>{item.status==='update'?`内容変更（${JSON.stringify(item.before)} → ${JSON.stringify(item.after)}）`:item.status==='new'?'ユーザー追加':item.status==='missing'?'退会ユーザーの削除':'ハッシュ値不一致'}</td><td><span className={risky?'validation risky':'validation ok'}>{risky?'要確認':'正常'}</span></td><td>{risky?'あり':'なし'}</td><td><button className={risky?'approval-btn danger':'approval-btn'} onClick={e=>{e.stopPropagation();void approveAndApply()}}>{risky?'差し戻し':'承認待ち'}</button></td></tr>
+                  const approvalLabel=risky?'差し戻し':currentPlan?.status==='approved'?'承認済み':'承認待ち'
+                  return <tr key={item.key} className={selectedKey===item.key?'selected':''} onClick={()=>{setSelectedKey(item.key);setRightClosed(false)}}><td><input type="checkbox"/></td><td>{item.key}</td><td><span className={`kind ${item.status}`}>{STATUS_LABEL[item.status]}</span></td><td>{item.status==='update'?`内容変更（${JSON.stringify(item.before)} → ${JSON.stringify(item.after)}）`:item.status==='new'?'ユーザー追加':item.status==='missing'?'退会ユーザーの削除':'ハッシュ値不一致'}</td><td><span className={risky?'validation risky':'validation ok'}>{risky?'要確認':'正常'}</span></td><td>{risky?'あり':'なし'}</td><td><button className={risky?'approval-btn danger':'approval-btn'} onClick={e=>{e.stopPropagation();if(risky){setTab('conflict');return}void approveAndApply()}}>{approvalLabel}</button></td></tr>
                 })}
               </tbody></table></div>
               <div className="table-footer"><span>{filtered.length ? `1 - ${Math.min(filtered.length,5)} / ${filtered.length} 件`:'0件'}</span><button onClick={()=>void runDryRun()} disabled={busy}>Dry-Runを作成</button><span>‹ <b>1</b> ›</span></div>
             </>}
             {tab==='validation'&&<div className="tab-panel"><h2>検証結果</h2><div className="check-grid"><p>✓ 必須項目：OK</p><p>✓ データ型：OK</p><p>✓ 重複チェック：OK</p><p>✓ 重複整合性：OK</p><p>✓ 更新条件：OK</p><p>✓ 件数チェック：OK</p></div></div>}
-            {tab==='conflict'&&<div className="tab-panel"><h2>競合検知</h2><p>{planId?'実行直前にDry-Run対象と現行データを再検証します。競合があればサーバー側で停止します。':'Dry-Runを作成すると競合検知を開始できます。'}</p></div>}
-            {tab==='approval'&&<div className="tab-panel"><h2>承認管理</h2><p>承認者・承認理由・承認時刻を記録し、承認後の対象内容を固定します。</p>{currentPlan&&<div className="approval-record">承認状態：{currentPlan.status}<br/>承認者：{currentPlan.approved_by||'未承認'}<br/>理由：{currentPlan.approved_reason||'未設定'}</div>}</div>}
+            {tab==='conflict'&&<div className="tab-panel"><h2>競合検知・再送キュー</h2><p>{planId?'実行直前にDry-Run対象と現行データを再検証します。競合があればサーバー側で停止します。':'Dry-Runを作成すると競合検知を開始できます。'}</p><div className="dlq-list">{data.dlq.filter(item=>item.status==='open').length ? data.dlq.filter(item=>item.status==='open').map(item=><div className="backup-row" key={item.id}><div><b>{item.record_key}</b><p>{item.reason}</p></div><button disabled={busy||role==='viewer'} onClick={()=>void retryDlq(item)}>再検証して新Plan作成</button></div>):<p>再送待ちの項目はありません。</p>}</div></div>}
+            {tab==='approval'&&<div className="tab-panel"><h2>承認管理</h2><p>承認者・承認理由・承認時刻を記録し、承認後の対象内容を固定します。</p>{data.plans.filter(plan=>plan.status==='ready'||plan.status==='approved').length ? data.plans.filter(plan=>plan.status==='ready'||plan.status==='approved').map(plan=><div className="approval-record" key={plan.id}><b>Plan #{plan.id}</b>　状態：{plan.status==='approved'?'承認済み':'承認待ち'}<br/>承認者：{plan.approved_by||'未承認'}<br/>理由：{plan.approved_reason||'未設定'}<br/>{plan.status==='ready'&&<button className="approval-btn" disabled={busy||role==='viewer'} onClick={()=>void approvePlan(plan)}>承認する</button>}</div>):<p>承認待ちまたは承認済みのPlanはありません。</p>}<div className="approval-record"><b>承認プロセス</b><br/>Dry-Run作成 → 承認者承認 → 対象内容固定 → 実行時再検証 → 反映</div></div>}
             {tab==='report'&&<div className="tab-panel"><h2>保全ポイント</h2>{data.backups.slice(0,8).map(backup=><div className="backup-row" key={backup.id}><b>Backup #{backup.id} · {backup.kind}</b><span>{dateTime(backup.created_at)}</span><button onClick={()=>void restoreBackup(backup)}>復元</button></div>)}</div>}
           </section>
         </div>
@@ -238,7 +251,7 @@ export default function Workbench(){
       </aside>}
     </main>
 
-    {screen==='review'&&<footer className="bottom-action"><div className="bottom-alert"><span>⚠</span><b>未反映の変更：{data.items.filter(x=>x.status!=='unchanged').length}件（要確認 {warning+danger}件・危険 {danger}件）</b><small>※ 危険な変更が含まれているため、反映できません。検証結果と承認状態を確認してください。</small></div><button className="discard" disabled={busy} onClick={()=>{setPlanId(null);flash('変更を破棄しました。')}}>▧　変更を破棄</button><button className="apply" disabled={busy||role==='viewer'||(!planId&&!selected)} onClick={()=>planId?void approveAndApply():void runDryRun()}>▶　{planId?'承認して反映':'変更を反映'}　</button></footer>}
+    {screen==='review'&&<footer className="bottom-action"><div className="bottom-alert"><span>{danger||warning?'⚠':'✓'}</span><b>未反映の変更：{data.items.filter(x=>x.status!=='unchanged').length}件（要確認 {warning+danger}件・危険 {danger}件）</b><small>{danger||warning?'検証結果と承認状態を確認してください。危険な変更があれば反映を停止します。':'検証に問題がありません。承認後に競合を再検証して反映できます。'}</small></div><button className="discard" disabled={busy} onClick={()=>{setPlanId(null);flash('変更を破棄しました。')}}>▧　変更を破棄</button><button className="apply" disabled={busy||role==='viewer'||(!planId&&!selected)} onClick={()=>planId?void approveAndApply():void runDryRun()}>▶　{planId?(currentPlan?.status==='approved'?'競合を再検証して反映':'承認して反映'):'変更を反映'}　</button></footer>}
 
     <input ref={fileRef} className="hidden" type="file" accept="application/json,.json" onChange={e=>void importJson(e.target.files?.[0])}/>
     {toast&&<div className="toast">{toast}</div>}
