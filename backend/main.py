@@ -21,7 +21,7 @@ DB_PATH = Path(os.environ.get("SAFESHIFT_DB", ROOT / "safeshift_ops.sqlite3"))
 DIST = ROOT / "frontend" / "dist"
 
 app = FastAPI(title="SafeShift Studio API", version="0.2.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Demo-Role"])
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Demo-Role", "X-Proxy-Token"])
 
 
 class IncomingRecord(BaseModel):
@@ -37,6 +37,14 @@ class ProxyGrantRequest(BaseModel):
     node_key: str = Field(min_length=1, max_length=40)
     reason: str = Field(min_length=4, max_length=240)
     minutes: int = Field(ge=30, le=120)
+
+
+class ApprovalRequest(BaseModel):
+    reason: str = Field(min_length=4, max_length=240)
+
+
+class RestoreRequest(BaseModel):
+    reason: str = Field(min_length=4, max_length=240)
 
 
 def now() -> str:
@@ -77,11 +85,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL,actor TEXT NOT NULL DEFAULT 'system',target_key TEXT,before_json TEXT,after_json TEXT);
         CREATE TABLE IF NOT EXISTS dlq(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,record_key TEXT NOT NULL,reason TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open');
         CREATE TABLE IF NOT EXISTS proxy_grants(id INTEGER PRIMARY KEY AUTOINCREMENT,token_hash TEXT NOT NULL,node_key TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,revoked_at TEXT,actor TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS restore_plans(id INTEGER PRIMARY KEY AUTOINCREMENT,backup_id INTEGER NOT NULL,created_at TEXT NOT NULL,status TEXT NOT NULL,target_hash TEXT NOT NULL,current_hash TEXT NOT NULL,approved_by TEXT,approved_reason TEXT,approved_at TEXT,FOREIGN KEY(backup_id) REFERENCES backups(id));
         """)
         existing_columns = {row["name"] for row in db.execute("PRAGMA table_info(audit_log)")}
         for name, definition in (("actor", "TEXT NOT NULL DEFAULT 'system'"), ("target_key", "TEXT"), ("before_json", "TEXT"), ("after_json", "TEXT")):
             if name not in existing_columns:
                 db.execute(f"ALTER TABLE audit_log ADD COLUMN {name} {definition}")
+        plan_columns = {row["name"] for row in db.execute("PRAGMA table_info(plans)")}
+        for name, definition in (("target_hash", "TEXT"), ("approved_by", "TEXT"), ("approved_reason", "TEXT"), ("approved_at", "TEXT")):
+            if name not in plan_columns:
+                db.execute(f"ALTER TABLE plans ADD COLUMN {name} {definition}")
         if db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0:
             target = [
                 ("usr_1001", {"name": "佐藤 花子", "email": "hanako@example.test", "plan": "standard", "status": "active"}),
@@ -157,6 +170,34 @@ def public_items(items):
     return [{**item, "before": mask(item["before"]), "after": mask(item["after"])} for item in items]
 
 
+def validate_records(records: list[IncomingRecord]) -> list[str]:
+    errors = []
+    emails = {}
+    allowed_plans = {"basic", "standard", "premium", "pro"}
+    allowed_statuses = {"active", "inactive", "suspended"}
+    for entry in records:
+        payload = entry.payload
+        key = entry.key.strip()
+        missing = [name for name in ("name", "email", "plan", "status") if name not in payload]
+        if missing:
+            errors.append(f"{key}: 必須項目が不足しています: {', '.join(missing)}")
+        if "name" in payload and (not isinstance(payload["name"], str) or not payload["name"].strip()):
+            errors.append(f"{key}: nameは空でない文字列である必要があります")
+        email = payload.get("email")
+        if "email" in payload:
+            if not isinstance(email, str) or "@" not in email or "." not in email.split("@")[-1]:
+                errors.append(f"{key}: emailの形式が不正です")
+            elif email.lower() in emails:
+                errors.append(f"{key}: emailが重複しています ({email})")
+            else:
+                emails[email.lower()] = key
+        if "plan" in payload and payload["plan"] not in allowed_plans:
+            errors.append(f"{key}: planは basic, standard, premium, pro のいずれかです")
+        if "status" in payload and payload["status"] not in allowed_statuses:
+            errors.append(f"{key}: statusは active, inactive, suspended のいずれかです")
+    return errors
+
+
 def require_demo_admin(x_demo_role: str = Header(default="viewer", alias="X-Demo-Role")) -> str:
     if x_demo_role != "admin":
         raise HTTPException(403, "この操作にはデモ管理者ロールが必要です。")
@@ -196,16 +237,17 @@ def health():
 def get_state():
     with connect() as db:
         items = compare(db)
-        plans = [dict(row) for row in db.execute("SELECT id,created_at,status,source_count FROM plans ORDER BY id DESC LIMIT 8")]
+        plans = [dict(row) for row in db.execute("SELECT id,created_at,status,source_count,target_hash,approved_by,approved_reason,approved_at FROM plans ORDER BY id DESC LIMIT 8")]
         backups = [dict(row) for row in db.execute("SELECT id,plan_id,kind,created_at FROM backups ORDER BY id DESC LIMIT 8")]
         audit_rows = [dict(row) for row in db.execute("SELECT id,created_at,action,detail,actor,target_key,before_json,after_json FROM audit_log ORDER BY id DESC LIMIT 500")]
         dlq = [dict(row) for row in db.execute("SELECT id,created_at,record_key,reason,status FROM dlq ORDER BY id DESC LIMIT 12")]
         grants = [dict(row) for row in db.execute("SELECT id,node_key,reason,created_at,expires_at,actor FROM proxy_grants WHERE revoked_at IS NULL ORDER BY id DESC LIMIT 10")]
+        restore_plans = [dict(row) for row in db.execute("SELECT id,backup_id,created_at,status,target_hash,current_hash,approved_by,approved_reason,approved_at FROM restore_plans ORDER BY id DESC LIMIT 8")]
         record_count = db.execute("SELECT COUNT(*) FROM records").fetchone()[0]
     for row in audit_rows:
         row["before"] = mask(json.loads(row.pop("before_json"))) if row.get("before_json") else None
         row["after"] = mask(json.loads(row.pop("after_json"))) if row.get("after_json") else None
-    return dict(summary=count_items(items), record_count=record_count, items=public_items(items), plans=plans, backups=backups, audit=audit_rows, dlq=dlq, grants=grants, mask_pii=True)
+    return dict(summary=count_items(items), record_count=record_count, items=public_items(items), plans=plans, backups=backups, restore_plans=restore_plans, audit=audit_rows, dlq=dlq, grants=grants, mask_pii=True)
 
 
 @app.post("/api/proxy-grants")
@@ -276,10 +318,13 @@ def import_incoming(batch: IncomingBatch, actor: str = Depends(require_editor)):
     keys = [entry.key.strip() for entry in batch.records]
     if any(not key for key in keys) or len(set(keys)) != len(keys):
         raise HTTPException(400, "レコードIDが空か重複しています。")
+    validation_errors = validate_records(batch.records)
+    if validation_errors:
+        raise HTTPException(422, {"message": "データ検証に失敗しました。", "validation_errors": validation_errors})
     with connect() as db:
         db.execute("DELETE FROM incoming")
         db.executemany("INSERT INTO incoming VALUES(?,?)", [(entry.key.strip(), canonical(entry.payload)) for entry in batch.records])
-        audit(db, "source_imported", f"JSONから{len(batch.records)}件を取り込みました。", actor, after={"record_count": len(batch.records)})
+        audit(db, "source_imported", f"JSONから{len(batch.records)}件を取り込みました。データ検証を通過しました。", actor, after={"record_count": len(batch.records), "validation": "passed"})
     return {"ok": True, "count": len(batch.records)}
 
 
@@ -287,9 +332,23 @@ def import_incoming(batch: IncomingBatch, actor: str = Depends(require_editor)):
 def dry_run(actor: str = Depends(require_editor)):
     with connect() as db:
         items = compare(db)
-        plan_id = db.execute("INSERT INTO plans(created_at,status,items_json,source_count) VALUES(?,?,?,?)", (now(), "ready", canonical(items), sum(x["status"] != "missing" for x in items))).lastrowid
+        target_hash = digest(items)
+        plan_id = db.execute("INSERT INTO plans(created_at,status,items_json,source_count,target_hash) VALUES(?,?,?,?,?)", (now(), "ready", canonical(items), sum(x["status"] != "missing" for x in items), target_hash)).lastrowid
         audit(db, "dry_run", f"Plan #{plan_id}: {len(items)}件を比較しました。", actor, after=count_items(items))
-    return dict(plan_id=plan_id, summary=count_items(items), items=public_items(items))
+    return dict(plan_id=plan_id, target_hash=target_hash, summary=count_items(items), items=public_items(items))
+
+
+@app.post("/api/plans/{plan_id}/approve")
+def approve_plan(plan_id: int, payload: ApprovalRequest, actor: str = Depends(require_demo_admin)):
+    with connect() as db:
+        plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if not plan:
+            raise HTTPException(404, "プランが見つかりません。")
+        if plan["status"] != "ready":
+            raise HTTPException(409, "承認待ちではないプランです。")
+        db.execute("UPDATE plans SET status='approved',approved_by=?,approved_reason=?,approved_at=? WHERE id=?", (actor, payload.reason.strip(), now(), plan_id))
+        audit(db, "plan_approved", f"Plan #{plan_id}: 承認者が対象内容を固定しました。理由: {payload.reason.strip()}", actor, after={"target_hash": plan["target_hash"], "reason": payload.reason.strip()})
+    return dict(ok=True, plan_id=plan_id, status="approved", approved_by=actor, approved_reason=payload.reason.strip())
 
 
 @app.post("/api/plans/{plan_id}/execute")
@@ -300,11 +359,15 @@ def execute_plan(plan_id: int, actor: str = Depends(require_editor)):
         plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
         if not plan:
             raise HTTPException(404, "プランが見つかりません。")
-        if plan["status"] != "ready":
-            raise HTTPException(409, "このプランは実行できません。再度Dry-Runしてください。")
+        if plan["status"] != "approved":
+            raise HTTPException(409, "承認されていないプランです。デモ管理者による承認が必要です。")
         items = json.loads(plan["items_json"])
+        current_items = compare(db)
+        target_changed = digest(current_items) != plan["target_hash"]
         current = {r["record_key"]: r["payload_hash"] for r in db.execute("SELECT record_key,payload_hash FROM records")}
         stale = [x["key"] for x in items if x["status"] in ("new", "update", "hash_mismatch") and current.get(x["key"]) != x["before_hash"]]
+        if target_changed:
+            stale = sorted(set(stale + [x["key"] for x in current_items]))
         if stale:
             db.execute("UPDATE plans SET status='stale' WHERE id=?", (plan_id,))
             db.executemany("INSERT INTO dlq(created_at,record_key,reason) VALUES(?,?,?)", [(now(), key, "Dry-Run後に対象データが変更されました。") for key in stale])
@@ -326,15 +389,65 @@ def execute_plan(plan_id: int, actor: str = Depends(require_editor)):
     return dict(ok=True, applied=applied, before_backup_id=before_id, after_backup_id=after_id)
 
 
+@app.post("/api/backups/{backup_id}/restore/dry-run")
+def restore_dry_run(backup_id: int, actor: str = Depends(require_editor)):
+    with connect() as db:
+        backup = db.execute("SELECT * FROM backups WHERE id=?", (backup_id,)).fetchone()
+        if not backup:
+            raise HTTPException(404, "バックアップが見つかりません。")
+        target = json.loads(backup["records_json"])
+        current = snapshot(db)
+        target_hash = digest(target)
+        current_hash = digest(current)
+        restore_id = db.execute(
+            "INSERT INTO restore_plans(backup_id,created_at,status,target_hash,current_hash) VALUES(?,?,?,?,?)",
+            (backup_id, now(), "ready", target_hash, current_hash),
+        ).lastrowid
+        audit(db, "restore_dry_run", f"Backup #{backup_id} の復元をDry-Runしました。復元Plan #{restore_id}を作成しました。", actor,
+              after={"restore_plan_id": restore_id, "target_hash": target_hash, "current_hash": current_hash,
+                    "target_record_count": len(target), "current_record_count": len(current)})
+    return dict(ok=True, restore_plan_id=restore_id, target_hash=target_hash, current_hash=current_hash,
+                target_record_count=len(target), current_record_count=len(current))
+
+
+@app.post("/api/restore-plans/{restore_id}/approve")
+def approve_restore_plan(restore_id: int, payload: RestoreRequest, actor: str = Depends(require_demo_admin)):
+    with connect() as db:
+        restore = db.execute("SELECT * FROM restore_plans WHERE id=?", (restore_id,)).fetchone()
+        if not restore:
+            raise HTTPException(404, "復元プランが見つかりません。")
+        if restore["status"] != "ready":
+            raise HTTPException(409, "承認待ちではない復元プランです。")
+        db.execute("UPDATE restore_plans SET status='approved',approved_by=?,approved_reason=?,approved_at=? WHERE id=?", (actor, payload.reason.strip(), now(), restore_id))
+        audit(db, "restore_approved", f"復元Plan #{restore_id}: Backup #{restore['backup_id']} の復元対象を承認者が固定しました。理由: {payload.reason.strip()}", actor,
+              after={"backup_id": restore["backup_id"], "target_hash": restore["target_hash"], "reason": payload.reason.strip()})
+    return dict(ok=True, restore_plan_id=restore_id, status="approved", approved_by=actor, approved_reason=payload.reason.strip())
+
+
 @app.post("/api/backups/{backup_id}/restore")
-def restore_backup(backup_id: int, actor: str = Depends(require_editor)):
+def restore_backup(backup_id: int, restore_plan_id: int, actor: str = Depends(require_editor)):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        restore = db.execute("SELECT * FROM restore_plans WHERE id=?", (restore_plan_id,)).fetchone()
+        if not restore:
+            raise HTTPException(404, "復元プランが見つかりません。")
+        if restore["backup_id"] != backup_id:
+            raise HTTPException(409, "復元プランとバックアップが一致しません。")
+        if restore["status"] != "approved":
+            raise HTTPException(409, "承認されていない復元です。デモ管理者による承認が必要です。")
         backup = db.execute("SELECT * FROM backups WHERE id=?", (backup_id,)).fetchone()
         if not backup:
             raise HTTPException(404, "バックアップが見つかりません。")
         data = json.loads(backup["records_json"])
         current = snapshot(db)
+        if digest(current) != restore["current_hash"]:
+            db.execute("UPDATE restore_plans SET status='stale' WHERE id=?", (restore_plan_id,))
+            audit(db, "restore_preflight_blocked", f"復元Plan #{restore_plan_id}: 復元前に現行データが変化したため停止しました。", actor,
+                  after={"backup_id": backup_id, "expected_hash": restore["current_hash"], "current_hash": digest(current)})
+            raise HTTPException(409, "復元前検証で現行データの変更を検知しました。復元を停止しました。")
+        if digest(data) != restore["target_hash"]:
+            db.execute("UPDATE restore_plans SET status='stale' WHERE id=?", (restore_plan_id,))
+            raise HTTPException(409, "復元対象が変更されています。新しい復元Dry-Runを作成してください。")
         safety_id = db.execute("INSERT INTO backups(plan_id,kind,created_at,records_json) VALUES(?,?,?,?)", (backup["plan_id"], "before_restore", now(), canonical(current))).lastrowid
         db.execute("DELETE FROM records")
         db.executemany("INSERT INTO records VALUES(?,?,?,?)", [(row["key"], canonical(row["payload"]), row["stored_hash"], now()) for row in data])
@@ -344,6 +457,7 @@ def restore_backup(backup_id: int, actor: str = Depends(require_editor)):
             before, after = current_map.get(key), restored_map.get(key)
             if canonical(before) != canonical(after):
                 audit(db, "record_restored", f"Backup #{backup_id} からレコードを復元しました。", actor, key, before, after)
+        db.execute("UPDATE restore_plans SET status='applied' WHERE id=?", (restore_plan_id,))
         audit(db, "backup_restored", f"Backup #{backup_id} を復元しました。復元直前の状態はBackup #{safety_id}に保全しました。", actor, after={"restored_backup_id": backup_id, "safety_backup_id": safety_id})
     return dict(ok=True, restored_backup_id=backup_id, safety_backup_id=safety_id)
 
@@ -357,7 +471,8 @@ def retry_dlq(item_id: int, actor: str = Depends(require_editor)):
         if row["status"] != "open":
             raise HTTPException(409, "この項目は再確認済みです。")
         items = compare(db)
-        plan_id = db.execute("INSERT INTO plans(created_at,status,items_json,source_count) VALUES(?,?,?,?)", (now(), "ready", canonical(items), sum(x["status"] != "missing" for x in items))).lastrowid
+        target_hash = digest(items)
+        plan_id = db.execute("INSERT INTO plans(created_at,status,items_json,source_count,target_hash) VALUES(?,?,?,?,?)", (now(), "ready", canonical(items), sum(x["status"] != "missing" for x in items), target_hash)).lastrowid
         db.execute("UPDATE dlq SET status='retry_planned' WHERE id=?", (item_id,))
         audit(db, "dlq_revalidated", f"{row['record_key']} を再検証し、Plan #{plan_id} を作成しました。", actor, row["record_key"], after=count_items(items))
     return dict(ok=True, plan_id=plan_id, summary=count_items(items), message="再検証が完了しました。新しい差分を確認してから反映してください。")
